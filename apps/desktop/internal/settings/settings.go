@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // Values is the persisted host configuration. Secret fields hold plaintext in
@@ -61,6 +62,10 @@ type WP struct {
 	ConsumerSecret string `json:"consumerSecret,omitempty"`
 	ExportID       string `json:"exportId,omitempty"`
 	ExportCronKey  string `json:"exportCronKey,omitempty"`
+	// AdminCookies is the wp-admin session copied from a browser (the
+	// "Cookie:" header). When the store protects wp-login with a captcha, this
+	// is the only way to reuse a session the operator opened by hand.
+	AdminCookies string `json:"adminCookies,omitempty"`
 }
 
 // Access configures the optional Cloudflare Access layer in front of the panel.
@@ -70,6 +75,9 @@ type Access struct {
 
 // Store reads and writes settings.json.
 type Store struct {
+	// mu guards the values: the panel handlers and the store sync run on
+	// different goroutines, and the sync saves the WordPress session.
+	mu     sync.Mutex
 	path   string
 	values Values
 	exists bool
@@ -97,17 +105,27 @@ func Open(path string) (*Store, error) {
 }
 
 // Exists reports whether settings.json was present at Open.
-func (s *Store) Exists() bool { return s.exists }
+func (s *Store) Exists() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.exists
+}
 
 // Path is the settings.json location.
 func (s *Store) Path() string { return s.path }
 
 // Values returns the loaded configuration (secrets in clear, in memory only).
-func (s *Store) Values() Values { return s.values }
+func (s *Store) Values() Values {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.values
+}
 
 // Update replaces the configuration and writes it atomically. Secrets are
 // encrypted by the platform codec before they touch the disk.
 func (s *Store) Update(values Values) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	raw, err := encode(values)
 	if err != nil {
 		return err
@@ -143,6 +161,7 @@ func (v Values) Redacted() Values {
 	out.WP.AdminPassword = Mask(out.WP.AdminPassword)
 	out.WP.ConsumerSecret = Mask(out.WP.ConsumerSecret)
 	out.WP.ExportCronKey = Mask(out.WP.ExportCronKey)
+	out.WP.AdminCookies = Mask(out.WP.AdminCookies)
 	out.WebhookSecret = Mask(out.WebhookSecret)
 	out.TunnelToken = Mask(out.TunnelToken)
 	out.StationSecret = Mask(out.StationSecret)
@@ -187,6 +206,9 @@ func sealValues(v Values) (Values, error) {
 	if v.WP.ExportCronKey, err = seal(v.WP.ExportCronKey); err != nil {
 		return Values{}, err
 	}
+	if v.WP.AdminCookies, err = seal(v.WP.AdminCookies); err != nil {
+		return Values{}, err
+	}
 	if v.WebhookSecret, err = seal(v.WebhookSecret); err != nil {
 		return Values{}, err
 	}
@@ -208,6 +230,9 @@ func openValues(v Values) (Values, error) {
 		return Values{}, err
 	}
 	if v.WP.ExportCronKey, err = open(v.WP.ExportCronKey); err != nil {
+		return Values{}, err
+	}
+	if v.WP.AdminCookies, err = open(v.WP.AdminCookies); err != nil {
 		return Values{}, err
 	}
 	if v.WebhookSecret, err = open(v.WebhookSecret); err != nil {

@@ -283,6 +283,19 @@ func SetHtml(html string) {
 	}
 }
 
+// AddPageScript registers JavaScript that runs at the start of every document
+// loaded from now on (WebView2's AddScriptToExecuteOnDocumentCreated). It is
+// how the store login bar reaches the remote page without eval timing races.
+// Safe from any goroutine.
+func AddPageScript(script string) {
+	mu.Lock()
+	w := instance
+	mu.Unlock()
+	if w != nil {
+		w.Dispatch(func() { w.Init(script) })
+	}
+}
+
 // Quit stops the message loop. Safe from any goroutine.
 func Quit() {
 	mu.Lock()

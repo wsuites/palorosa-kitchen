@@ -15,6 +15,8 @@
   let { revision = 0, notify }: Props = $props()
 
   let list = $state<PanelList | null>(null)
+  let loading = $state(true)
+  let loadError = $state('')
 
   let printing = $state(false)
 
@@ -108,6 +110,8 @@
     const date = day.date
     const from = day.from
     const to = day.to
+    loading = true
+    loadError = ''
     try {
       if (mode) {
         const dates = rangeDates(from, to)
@@ -122,11 +126,22 @@
         if (day.range || date !== day.date) return
         list = result.list
       }
-    } catch {
+      loadError = ''
+    } catch (error) {
+      // Keep the reason on screen: an empty list and a failed request look the
+      // same otherwise, and the operator waits forever.
       if (mode) {
-        if (day.range && day.from === from && day.to === to) list = null
+        if (day.range && day.from === from && day.to === to) {
+          list = null
+          loadError = (error as Error).message
+        }
       } else if (!day.range && date === day.date) {
         list = null
+        loadError = (error as Error).message
+      }
+    } finally {
+      if (mode ? day.range && day.from === from && day.to === to : !day.range && date === day.date) {
+        loading = false
       }
     }
   }
@@ -186,7 +201,24 @@
     </div>
   {/if}
 
-  {#if !list || (list.entries?.length ?? 0) === 0}
+  {#if !list}
+    <div class="clip-wrap">
+      <div class="clip" aria-hidden="true"></div>
+      <div class="clipboard">
+        {#if loading}
+          <p class="muted">{labels.lista.loading}</p>
+        {:else if loadError}
+          <div class="load-error" role="alert">
+            <b>{labels.lista.loadFailed}</b>
+            <span>{loadError}</span>
+            <button class="btn btn-ghost btn-sm" onclick={load}>{labels.lista.retry}</button>
+          </div>
+        {:else}
+          <p class="muted">{day.range ? labels.lista.rangeEmpty : labels.lista.empty}</p>
+        {/if}
+      </div>
+    </div>
+  {:else if (list.entries?.length ?? 0) === 0}
     <div class="clip-wrap">
       <div class="clip" aria-hidden="true"></div>
       <div class="clipboard">
@@ -268,3 +300,19 @@
     </div>
   {/if}
 </section>
+
+<style>
+  .load-error {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    padding: 14px 16px;
+    color: var(--danger);
+    font-size: 13px;
+  }
+  .load-error span {
+    color: var(--text);
+    overflow-wrap: anywhere;
+  }
+</style>

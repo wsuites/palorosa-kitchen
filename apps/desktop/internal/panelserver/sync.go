@@ -3,6 +3,7 @@ package panelserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"runtime/debug"
@@ -29,11 +30,18 @@ const DefaultFullSyncMinutes = 180
 // orderSyncer serialises store syncs from the button and the background loop.
 type orderSyncer struct {
 	// run syncs the dates; full forces the exact WP All Export even for the
-	// days that already have one.
-	run func(context.Context, []string, bool) (any, error)
+	// days that already have one. progress reports the step being done.
+	run func(context.Context, []string, bool, func(string)) (any, error)
+	// onStep runs when the step changes, so the panel hears it live (and the
+	// app log keeps a trail of a sync that took long or failed).
+	onStep func(step string)
 
 	mu        sync.Mutex
 	running   bool
+	cancel    context.CancelFunc
+	canceled  bool
+	step      string
+	startedAt time.Time
 	last      time.Time
 	lastFull  time.Time
 	lastDates string
@@ -88,10 +96,17 @@ func requestedDates(extra string, dates []string) []string {
 }
 
 type syncStatus struct {
-	OK       bool   `json:"ok"`
-	Enabled  bool   `json:"enabled"`
-	Running  bool   `json:"running"`
-	Interval int    `json:"intervalMinutes"`
+	OK       bool `json:"ok"`
+	Enabled  bool `json:"enabled"`
+	Running  bool `json:"running"`
+	Interval int  `json:"intervalMinutes"`
+	// Step is what the sync is doing right now ("Iniciando sesión en la
+	// tienda…"), so the panel shows progress instead of a silent spinner.
+	Step string `json:"step,omitempty"`
+	// Elapsed is how many seconds the running sync has been going.
+	Elapsed int `json:"elapsedSeconds,omitempty"`
+	// Canceled marks the last run the operator stopped.
+	Canceled bool   `json:"canceled,omitempty"`
 	At       string `json:"at,omitempty"`
 	Result   any    `json:"result,omitempty"`
 	Error    string `json:"error,omitempty"`
@@ -107,28 +122,105 @@ func (o *orderSyncer) sync(ctx context.Context, dates []string, full bool) bool 
 		o.mu.Unlock()
 		return false
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	o.running = true
+	o.canceled = false
+	o.cancel = cancel
+	o.step = "Preparando la sincronización…"
+	o.startedAt = time.Now()
+	o.err = ""
+	step := o.step
 	o.mu.Unlock()
+	o.publish(step)
 
-	result, err := o.run(ctx, dates, full)
+	// A panic in the run would otherwise leave the syncer marked as running
+	// forever (runSync recovers and logs it); this defer unlocks it.
+	finished := false
+	defer func() {
+		if finished {
+			return
+		}
+		o.mu.Lock()
+		o.running = false
+		o.cancel = nil
+		o.step = ""
+		o.err = "la sincronización falló de forma inesperada"
+		o.last = time.Now()
+		o.lastDates = ""
+		o.mu.Unlock()
+	}()
+
+	result, err := o.run(ctx, dates, full, o.progress)
+	cancel()
+	finished = true
 
 	o.mu.Lock()
-	defer o.mu.Unlock()
 	o.running = false
+	o.cancel = nil
 	o.last = time.Now()
 	if full {
 		o.lastFull = o.last
 	}
 	o.lastDates = key
+	o.step = ""
 	if result != nil {
 		o.result = result
 	}
+	o.canceled = o.canceled || errors.Is(err, context.Canceled)
 	if err != nil {
-		o.err = err.Error()
+		if o.canceled {
+			// A stopped sync is not a failure and must not hold the cooldown:
+			// the operator can retry at once.
+			o.err = ""
+			o.lastDates = ""
+		} else {
+			o.err = err.Error()
+		}
+		o.mu.Unlock()
 		return true
 	}
 	o.err = ""
 	o.result = result
+	o.mu.Unlock()
+	return true
+}
+
+// progress records the step the sync is on and tells the panel.
+func (o *orderSyncer) progress(step string) {
+	step = strings.TrimSpace(step)
+	if step == "" {
+		return
+	}
+	o.mu.Lock()
+	if !o.running || o.step == step {
+		o.mu.Unlock()
+		return
+	}
+	o.step = step
+	o.mu.Unlock()
+	o.publish(step)
+}
+
+func (o *orderSyncer) publish(step string) {
+	if o.onStep != nil {
+		o.onStep(step)
+	}
+}
+
+// stop cancels the sync in flight, if any. It is what the panel's "Detener"
+// button calls.
+func (o *orderSyncer) stop() bool {
+	o.mu.Lock()
+	if !o.running || o.cancel == nil {
+		o.mu.Unlock()
+		return false
+	}
+	o.canceled = true
+	o.step = "Deteniendo…"
+	cancel := o.cancel
+	o.mu.Unlock()
+	cancel()
+	o.publish("Deteniendo…")
 	return true
 }
 
@@ -153,7 +245,19 @@ func (o *orderSyncer) due(interval, fullInterval int, now time.Time) (run, full 
 func (o *orderSyncer) status(interval int) syncStatus {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	out := syncStatus{OK: true, Enabled: true, Running: o.running, Interval: interval, Result: o.result, Error: o.err}
+	out := syncStatus{
+		OK:       true,
+		Enabled:  true,
+		Running:  o.running,
+		Interval: interval,
+		Step:     o.step,
+		Canceled: o.canceled,
+		Result:   o.result,
+		Error:    o.err,
+	}
+	if o.running && !o.startedAt.IsZero() {
+		out.Elapsed = int(time.Since(o.startedAt).Seconds())
+	}
 	if !o.last.IsZero() {
 		out.At = o.last.Format(time.RFC3339)
 	}
@@ -256,4 +360,13 @@ func (s *Server) handleSyncRun(w http.ResponseWriter, r *http.Request) {
 		code = http.StatusBadGateway
 	}
 	writeJSON(w, code, status)
+}
+
+// handleSyncStop cancels the sync in flight (the panel's "Detener").
+func (s *Server) handleSyncStop(w http.ResponseWriter, _ *http.Request) {
+	if s.syncer == nil || !s.syncer.stop() {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "stopped": false})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "stopped": true})
 }

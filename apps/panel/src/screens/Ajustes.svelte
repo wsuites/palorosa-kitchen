@@ -2,7 +2,7 @@
   import { onMount } from 'svelte'
   import { api } from '../lib/api'
   import { labels } from '../lib/labels'
-  import type { CheckResult, Diagnostics, Invite, Notifications, PanelState, SessionRow, Settings, TunnelInfo, UpdateState } from '../lib/types'
+  import type { CheckResult, Diagnostics, Invite, Notifications, PanelState, SessionRow, Settings, StoreSession, TunnelInfo, UpdateState } from '../lib/types'
 
   interface Props {
     notify: (message: string, error?: boolean) => void
@@ -211,7 +211,7 @@
   }
 
   onMount(async () => {
-    await Promise.all([loadSettings(), loadAuth(), loadNotifications(), loadAutostart(), loadDiagnostics(), loadChecks(), loadUpdate()])
+    await Promise.all([loadSettings(), loadAuth(), loadNotifications(), loadAutostart(), loadDiagnostics(), loadChecks(), loadUpdate(), loadStoreSession()])
   })
 
   async function setNotification (key: keyof Notifications) {
@@ -487,6 +487,91 @@
     }
   }
 
+  // The saved WordPress session: the app syncs with it instead of posting the
+  // password, so a captcha the operator solves in the browser keeps working.
+  let storeSession = $state<StoreSession | null>(null)
+  let sessionCookies = $state('')
+  let sessionBusy = $state(false)
+  let sessionCheckBusy = $state(false)
+  let sessionConnecting = $state(false)
+
+  async function loadStoreSession () {
+    try {
+      storeSession = await api<StoreSession>('/api/panel/store/session')
+    } catch {
+      storeSession = null
+    }
+  }
+
+  async function connectStoreSession () {
+    if (sessionConnecting) return
+    sessionConnecting = true
+    try {
+      // The window navigates to the store's login right away; the app captures
+      // the session there and comes back to Ajustes by itself.
+      await api('/api/panel/store/login', { method: 'POST' })
+      notify(labels.ajustes.sessionConnecting)
+    } catch (error) {
+      notify((error as Error).message, true)
+    } finally {
+      sessionConnecting = false
+    }
+  }
+
+  async function saveStoreSession () {
+    if (!sessionCookies.trim() || sessionBusy) return
+    sessionBusy = true
+    try {
+      const result = await api<{ session: StoreSession }>('/api/panel/store/session', {
+        method: 'POST',
+        body: JSON.stringify({ cookies: sessionCookies }),
+      })
+      storeSession = result.session
+      sessionCookies = ''
+      if (result.session.valid) {
+        notify(labels.ajustes.sessionSaved)
+      } else {
+        notify(`${labels.ajustes.sessionSaveInvalid} ${result.session.detail ?? ''}`.trim(), true)
+      }
+    } catch (error) {
+      notify((error as Error).message, true)
+    } finally {
+      sessionBusy = false
+    }
+  }
+
+  async function checkStoreSession () {
+    sessionCheckBusy = true
+    try {
+      const result = await api<{ session: StoreSession }>('/api/panel/store/session/check', { method: 'POST' })
+      storeSession = result.session
+      const message = result.session.valid ? labels.ajustes.sessionValid : labels.ajustes.sessionInvalid
+      notify(`${message} ${result.session.detail ?? ''}`.trim(), !result.session.valid)
+    } catch (error) {
+      notify((error as Error).message, true)
+    } finally {
+      sessionCheckBusy = false
+    }
+  }
+
+  async function clearStoreSession () {
+    try {
+      await api('/api/panel/store/session', { method: 'DELETE' })
+      storeSession = { stored: false, valid: false, checked: false }
+      notify(labels.ajustes.sessionCleared)
+    } catch (error) {
+      notify((error as Error).message, true)
+    }
+  }
+
+  // Green only once the app has checked the cookie against wp-admin; a stored
+  // session that was never checked stays neutral instead of warning.
+  const sessionStamp = $derived(
+    !storeSession?.stored || !storeSession.checked
+      ? 'neutral'
+      : storeSession.valid ? 'herb' : 'jam',
+  )
+
   // Copies text even where the async clipboard API is blocked (old WebView,
   // plain http): falls back to a hidden textarea + execCommand.
   async function copyText (text: string, done: string) {
@@ -682,6 +767,51 @@
           <button class="btn btn-ghost" onclick={testLogin} disabled={busy || loginTesting || restarting}>
             {loginTesting ? labels.ajustes.loginTesting : labels.ajustes.loginTest}
           </button>
+        </div>
+
+        <div class="session">
+          <div class="session-head">
+            <h4>{labels.ajustes.sessionTitle}</h4>
+            <span class="stamp {sessionStamp}">
+              {#if storeSession?.stored}
+                {storeSession.user ? `${labels.ajustes.sessionStored} · ${storeSession.user}` : labels.ajustes.sessionStored}
+              {:else}
+                {labels.ajustes.sessionNone}
+              {/if}
+            </span>
+          </div>
+          <p class="helper">{labels.ajustes.sessionHint}</p>
+          {#if storeSession?.checked && storeSession.detail}
+            <p class="helper session-detail" class:err={!storeSession.valid}>{storeSession.detail}</p>
+          {/if}
+          <div class="actions">
+            <button class="btn btn-primary" onclick={connectStoreSession} disabled={sessionConnecting}>
+              {sessionConnecting ? labels.ajustes.sessionConnecting : labels.ajustes.sessionConnect}
+            </button>
+            {#if storeSession?.stored}
+              <button class="btn btn-ghost" onclick={checkStoreSession} disabled={sessionCheckBusy}>
+                {sessionCheckBusy ? labels.ajustes.sessionSaving : labels.ajustes.sessionCheck}
+              </button>
+              <button class="btn btn-ghost" onclick={clearStoreSession}>{labels.ajustes.sessionClear}</button>
+            {/if}
+          </div>
+          <p class="helper">{labels.ajustes.sessionConnectHint}</p>
+          <details class="session-manual">
+            <summary>{labels.ajustes.sessionManual}</summary>
+            <textarea
+              class="input session-cookie"
+              rows="3"
+              bind:value={sessionCookies}
+              placeholder={labels.ajustes.sessionPlaceholder}
+              spellcheck="false"
+            ></textarea>
+            <p class="helper">{labels.ajustes.sessionHow}</p>
+            <div class="actions">
+              <button class="btn btn-kraft" onclick={saveStoreSession} disabled={sessionBusy || !sessionCookies.trim()}>
+                {sessionBusy ? labels.ajustes.sessionSaving : labels.ajustes.sessionSave}
+              </button>
+            </div>
+          </details>
         </div>
       </div>
     </div>

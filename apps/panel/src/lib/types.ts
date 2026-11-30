@@ -15,6 +15,15 @@ export interface WpSettings {
   exportCronKey: string
 }
 
+/** WordPress session saved for the order sync (never carries the cookie). */
+export interface StoreSession {
+  stored: boolean
+  valid: boolean
+  user?: string
+  detail?: string
+  checked: boolean
+}
+
 export interface Settings {
   domain: string
   tunnelHostname: string

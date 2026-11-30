@@ -108,9 +108,22 @@ type Config struct {
 	// SyncOrders brings the given delivery dates (YYYY-MM-DD) up to date from
 	// the store: the WP All Export runs on the full cadence (first contact
 	// with a day and every full interval), later refreshes use the
-	// WooCommerce lookup, and full forces the export again. Nil disables the
-	// sync.
-	SyncOrders func(context.Context, []string, bool) (any, error)
+	// WooCommerce lookup, and full forces the export again. progress reports
+	// the step being done so the panel is never left without feedback. Nil
+	// disables the sync.
+	SyncOrders func(context.Context, []string, bool, func(string)) (any, error)
+	// StoreSession reports the WordPress session saved for the order sync.
+	// Nil hides the session card in Ajustes.
+	StoreSession func() StoreSession
+	// SaveStoreSession stores the pasted cookie header and verifies it.
+	SaveStoreSession func(cookies string) (StoreSession, error)
+	// CheckStoreSession verifies the session already stored.
+	CheckStoreSession func() (StoreSession, error)
+	// ClearStoreSession drops the saved cookies.
+	ClearStoreSession func() error
+	// OpenStoreLogin opens the store's wp-login in the default browser, so the
+	// operator solves the captcha there and copies the cookie back.
+	OpenStoreLogin func() error
 	// HandoffBundle returns the state a machine that claims a one-time code
 	// downloads to take over as host (settings, catalog, print template,
 	// targets and bots; never the WhatsApp sessions). Nil disables the
@@ -157,6 +170,17 @@ type Diagnostics struct {
 	LogPath   string `json:"logPath,omitempty"`
 }
 
+// StoreSession is the state of the WordPress session used by the order sync.
+// The cookie itself never travels to the panel; User is only the WordPress
+// account it belongs to, enough to tell one session from another.
+type StoreSession struct {
+	Stored  bool   `json:"stored"`
+	Valid   bool   `json:"valid"`
+	User    string `json:"user,omitempty"`
+	Detail  string `json:"detail,omitempty"`
+	Checked bool   `json:"checked"`
+}
+
 // TunnelInfo is the tunnel state the panel reports. User text comes from the
 // label maps; this stays machine readable.
 type TunnelInfo struct {
@@ -196,7 +220,16 @@ func New(cfg Config) *Server {
 		// lastFull starts at process start: the startup sync already exports
 		// any day without a marker, so the first forced full export waits one
 		// full interval.
-		server.syncer = &orderSyncer{run: cfg.SyncOrders, lastFull: time.Now()}
+		server.syncer = &orderSyncer{
+			run:      cfg.SyncOrders,
+			lastFull: time.Now(),
+			// Every step reaches the panel (SSE) and app.log, so a sync that
+			// takes minutes can be followed and a failure leaves a trail.
+			onStep: func(step string) {
+				logger.Printf("sync: %s", step)
+				server.Publish("sync")
+			},
+		}
 	}
 	return server
 }
@@ -268,6 +301,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/panel/list", s.authenticated(s.handleList))
 	mux.HandleFunc("GET /api/panel/sync", s.authenticated(s.handleSyncGet))
 	mux.HandleFunc("POST /api/panel/sync", s.authenticated(s.handleSyncRun))
+	// A sync can be started by any signed-in viewer (the store cooldown keeps
+	// it safe), so it can be stopped by the same viewer: the panel's Detener
+	// button appears on the Lista screen, which spectators also see.
+	mux.HandleFunc("POST /api/panel/sync/cancel", s.authenticated(s.handleSyncStop))
+	mux.HandleFunc("GET /api/panel/store/session", s.hostOnly(s.handleStoreSessionGet))
+	mux.HandleFunc("POST /api/panel/store/session", s.hostOnly(s.handleStoreSessionSave))
+	mux.HandleFunc("POST /api/panel/store/session/check", s.hostOnly(s.handleStoreSessionCheck))
+	mux.HandleFunc("DELETE /api/panel/store/session", s.hostOnly(s.handleStoreSessionDelete))
+	mux.HandleFunc("POST /api/panel/store/login", s.hostOnly(s.handleStoreLogin))
 	mux.HandleFunc("GET /api/panel/orders", s.authenticated(s.handleOrders))
 	mux.HandleFunc("GET /api/panel/order-details", s.authenticated(s.handleOrderDetails))
 	mux.HandleFunc("POST /api/panel/orders/{date}/{number}/remove", s.hostOnly(s.handleRemoveOrder))

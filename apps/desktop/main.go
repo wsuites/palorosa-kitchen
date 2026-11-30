@@ -245,6 +245,9 @@ func startHost(cfg config.Config, store *settings.Store) {
 	homeURL := fmt.Sprintf("http://127.0.0.1:%d/", cfg.PanelPort)
 	bot := startBot(cfg, homeURL)
 	notifyManager := startNotify(cfg, bot)
+	// The in-app WordPress login shows a bar with a way back; the binding must
+	// exist before the store page loads.
+	bindStoreLogin()
 
 	if bot.client != nil {
 		if err := window.Bind("palorosaRetryPairing", bot.retryPairing); err != nil {
@@ -798,7 +801,7 @@ func startPanel(cfg config.Config, bot *botShell, targets *notify.Manager, store
 			}
 			return bot.panel.PanelSnapshot()
 		},
-		SyncOrders: func(ctx context.Context, dates []string, full bool) (any, error) {
+		SyncOrders: func(ctx context.Context, dates []string, full bool, progress func(string)) (any, error) {
 			if bot == nil || bot.panel == nil {
 				return nil, errors.New("cocina no disponible")
 			}
@@ -813,6 +816,11 @@ func startPanel(cfg config.Config, bot *botShell, targets *notify.Manager, store
 			// interactive captcha) and keep its cookies for both the export
 			// and the WooCommerce lookup.
 			browserSession := browsersession.ForStore(cfg.DataDir, wp.AdminURL, wpexport.UserAgent)
+			report := func(step string) {
+				if progress != nil {
+					progress(step)
+				}
+			}
 			request := whatsapp.SyncRequest{
 				Dates:          dates,
 				APIBase:        wp.AdminURL,
@@ -826,10 +834,27 @@ func startPanel(cfg config.Config, bot *botShell, targets *notify.Manager, store
 				Base:           wp.AdminURL,
 				User:           wp.AdminUser,
 				Password:       wp.AdminPassword,
+				Cookies:        wp.AdminCookies,
 				ExportID:       wp.ExportID,
 				CronKey:        wp.ExportCronKey,
 				Token:          wp.ExportToken,
 				BrowserSession: browserSession,
+				Progress:       report,
+				SaveCookies: func(cookies string) {
+					// Keep the session the login just opened, so the store is
+					// not asked for a password (or a captcha) on every sync.
+					if store == nil || cookies == "" {
+						return
+					}
+					current := store.Values()
+					if current.WP.AdminCookies == cookies {
+						return
+					}
+					current.WP.AdminCookies = cookies
+					if err := store.Update(current); err != nil {
+						fmt.Fprintln(os.Stderr, "store session:", err)
+					}
+				},
 			})
 			if err != nil {
 				// Without the export the lookup still refreshes the days, as
@@ -837,10 +862,69 @@ func startPanel(cfg config.Config, bot *botShell, targets *notify.Manager, store
 				if request.APIKey == "" || request.APISecret == "" {
 					return nil, err
 				}
+				report("Export no disponible: se usará la consulta rápida a la tienda")
 			} else {
-				request.ExportRows = exporter.Rows
+				request.ExportRows = func(ctx context.Context, date string) ([][]string, error) {
+					report("Exportando los pedidos del " + date + "…")
+					return exporter.Rows(ctx, date)
+				}
 			}
+			report("Leyendo los pedidos de la tienda…")
 			return bot.panel.SyncStore(ctx, request)
+		},
+		StoreSession: func() panelserver.StoreSession {
+			return storeSessionInfo(store, &storeLogin)
+		},
+		SaveStoreSession: func(cookies string) (panelserver.StoreSession, error) {
+			storeLogin.reset()
+			if store == nil {
+				return panelserver.StoreSession{}, errors.New("configuración no disponible")
+			}
+			values := store.Values()
+			values.WP.AdminCookies = strings.TrimSpace(cookies)
+			if err := store.Update(values); err != nil {
+				return panelserver.StoreSession{}, err
+			}
+			info := panelserver.StoreSession{Stored: true, User: wpexport.SessionUser(cookies)}
+			// Check it now: the panel tells the operator whether the session
+			// really opens wp-admin instead of waiting for a failed sync.
+			wp := config.ResolveWP(values)
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+			info.Valid, info.Detail = wpexport.SessionClient(wp.AdminURL, values.WP.AdminCookies).Verify(ctx)
+			info.Checked = true
+			return info, nil
+		},
+		CheckStoreSession: func() (panelserver.StoreSession, error) {
+			storeLogin.reset()
+			if store == nil {
+				return panelserver.StoreSession{}, errors.New("configuración no disponible")
+			}
+			values := store.Values()
+			cookies := values.WP.AdminCookies
+			if strings.TrimSpace(cookies) == "" {
+				return panelserver.StoreSession{}, nil
+			}
+			info := panelserver.StoreSession{Stored: true, User: wpexport.SessionUser(cookies), Checked: true}
+			wp := config.ResolveWP(values)
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+			info.Valid, info.Detail = wpexport.SessionClient(wp.AdminURL, cookies).Verify(ctx)
+			return info, nil
+		},
+		ClearStoreSession: func() error {
+			if store == nil {
+				return errors.New("configuración no disponible")
+			}
+			values := store.Values()
+			if values.WP.AdminCookies == "" {
+				return nil
+			}
+			values.WP.AdminCookies = ""
+			return store.Update(values)
+		},
+		OpenStoreLogin: func() error {
+			return storeLogin.start(cfg, store)
 		},
 		SyncInterval: func() int {
 			if store != nil {

@@ -119,7 +119,9 @@ func TestLoginWrongPasswordKeepsCredentialsMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = client.Login(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "revisa el usuario y la contraseña") {
+	// The WordPress error text is preferred over a generic hint, but either
+	// message is a credentials failure, not a challenge.
+	if err == nil || (!strings.Contains(err.Error(), "La contraseña es incorrecta") && !strings.Contains(err.Error(), "revisa el usuario y la contraseña")) {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -180,5 +182,72 @@ func TestLoginReportsFailedBrowserSession(t *testing.T) {
 	err = client.Login(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "SiteGround") || !strings.Contains(err.Error(), "Microsoft Edge") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestParseCookiePairs(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want map[string]string
+	}{
+		{
+			name: "cookie header",
+			raw:  "Cookie: wordpress_logged_in_abc=ana%7C1; wordpress_test_cookie=WP%20Cookie%20check",
+			want: map[string]string{"wordpress_logged_in_abc": "ana%7C1", "wordpress_test_cookie": "WP%20Cookie%20check"},
+		},
+		{
+			name: "set-cookie attributes are dropped",
+			raw:  "wordpress_logged_in_abc=ana; Path=/; Domain=.palorosabreakfast.com; HttpOnly; SameSite=Lax",
+			want: map[string]string{"wordpress_logged_in_abc": "ana"},
+		},
+		{
+			name: "netscape export",
+			raw:  "# Netscape HTTP Cookie File\n.palorosabreakfast.com\tTRUE\t/\tTRUE\t0\twordpress_logged_in_abc\tana%7C1",
+			want: map[string]string{"wordpress_logged_in_abc": "ana%7C1"},
+		},
+		{
+			name: "netscape httponly line",
+			raw:  "#HttpOnly_.palorosabreakfast.com\tTRUE\t/\tTRUE\t0\twordpress_sec_abc\tana%7C2",
+			want: map[string]string{"wordpress_sec_abc": "ana%7C2"},
+		},
+		{
+			name: "empty",
+			raw:  "  \n\n",
+			want: map[string]string{},
+		},
+	}
+	for _, test := range cases {
+		got := map[string]string{}
+		for _, cookie := range parseCookiePairs(test.raw) {
+			got[cookie.Name] = cookie.Value
+		}
+		if len(got) != len(test.want) {
+			t.Fatalf("%s: parsed %v, want %v", test.name, got, test.want)
+		}
+		for name, value := range test.want {
+			if got[name] != value {
+				t.Fatalf("%s: %s = %q, want %q", test.name, name, got[name], value)
+			}
+		}
+	}
+}
+
+func TestSessionClientKeepsCookies(t *testing.T) {
+	client := SessionClient("https://example.com/wp-admin/", "wordpress_logged_in_abc=ana%7C1")
+	if !client.HasSession() {
+		t.Fatal("the saved cookie was not loaded")
+	}
+	if session := client.Session(); session != "wordpress_logged_in_abc=ana%7C1" {
+		t.Fatalf("Session = %q", session)
+	}
+}
+
+func TestLooksLikeCaptcha(t *testing.T) {
+	if !looksLikeCaptcha([]byte(`<div class="g-recaptcha"></div>`)) {
+		t.Fatal("reCAPTCHA page not detected")
+	}
+	if looksLikeCaptcha([]byte(`<form id="loginform"></form>`)) {
+		t.Fatal("plain login form flagged as a captcha")
 	}
 }

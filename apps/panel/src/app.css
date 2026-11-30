@@ -70,6 +70,38 @@
   box-sizing: border-box;
 }
 
+/* Brand scrollbars: the WebView2 window and every scrolling panel use the
+   Palorosa palette instead of the native gray Windows bar. */
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--pink-button);
+  border: 2px solid var(--bg);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--border-strong);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
 html {
   height: 100%;
   background: var(--bg);
@@ -729,10 +761,15 @@ svg {
   width: 40px;
 }
 
+/* Stays a table cell (flex on a <td> detaches it from the row height and
+   breaks the row divider); the children stack as blocks instead. */
 .cell-acct {
-  display: flex;
-  flex-direction: column;
   min-width: 150px;
+}
+
+.cell-acct b,
+.cell-acct span {
+  display: block;
 }
 
 .cell-acct b {
@@ -3042,4 +3079,56 @@ textarea.input {
   .attach-group-label {
     min-width: 100%;
   }
+}
+
+/* WordPress session card (Ajustes → Tienda): the cookie pasted from the
+   browser replaces the form login when the store puts a captcha in front. */
+.session {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px dashed var(--border-strong);
+}
+
+.session-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+
+.session-head h4 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.session-cookie {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  resize: vertical;
+  min-height: 62px;
+  margin: 4px 0 6px;
+}
+
+.session-detail.err {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.session-manual {
+  margin-top: 12px;
+}
+
+.session-manual summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.session-manual[open] summary {
+  margin-bottom: 8px;
 }

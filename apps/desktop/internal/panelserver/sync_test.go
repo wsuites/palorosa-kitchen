@@ -1,6 +1,7 @@
 package panelserver
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -42,10 +43,10 @@ func TestSyncerDueCadence(t *testing.T) {
 	start := time.Now()
 	syncer := &orderSyncer{last: start, lastFull: start}
 	cases := []struct {
-		name        string
-		after       time.Duration
-		wantRun     bool
-		wantFull    bool
+		name     string
+		after    time.Duration
+		wantRun  bool
+		wantFull bool
 	}{
 		{"nothing due", 5 * time.Minute, false, false},
 		{"lookup due", 11 * time.Minute, true, false},
@@ -65,4 +66,42 @@ func TestSyncerDueCadence(t *testing.T) {
 	if !run || full {
 		t.Fatalf("full export off: run=%v full=%v, want run=true full=false", run, full)
 	}
+}
+
+// TestSyncerCancel pins the stop button: cancelling the context ends the run,
+// the status says so and the cooldown does not block a retry.
+func TestSyncerCancel(t *testing.T) {
+	started := make(chan struct{})
+	var steps []string
+	syncer := &orderSyncer{
+		run: func(ctx context.Context, _ []string, _ bool, progress func(string)) (any, error) {
+			progress("Exportando los pedidos…")
+			close(started)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+		onStep: func(step string) { steps = append(steps, step) },
+	}
+	done := make(chan bool, 1)
+	go func() { done <- syncer.sync(context.Background(), []string{"2026-10-04"}, false) }()
+	<-started
+	if !syncer.stop() {
+		t.Fatal("stop should cancel a running sync")
+	}
+	if !<-done {
+		t.Fatal("the sync should report that it ran")
+	}
+	status := syncer.status(DefaultSyncMinutes)
+	if status.Running || !status.Canceled || status.Error != "" {
+		t.Fatalf("status after stop = %+v", status)
+	}
+	if len(syncer.lastDates) != 0 {
+		t.Fatal("a stopped sync must not keep the cooldown")
+	}
+	for _, step := range steps {
+		if step == "Exportando los pedidos…" {
+			return
+		}
+	}
+	t.Fatalf("the step never reached the panel: %v", steps)
 }

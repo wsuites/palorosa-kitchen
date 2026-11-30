@@ -118,11 +118,19 @@
   }
 
   onMount(() => {
+    // The in-app store login sends the window back with #ajustes, so the
+    // operator lands on the card that shows the captured session.
+    const wanted = window.location.hash.replace('#', '')
+    if (wanted && allowed.some((item) => item.id === wanted)) {
+      screen = wanted as Screen
+      window.history.replaceState({}, '', window.location.pathname)
+    }
     void loadTunnel()
     // Live updates from the server (Phase 4): the screens refetch on any event.
     const source = new EventSource('/api/panel/events')
     source.addEventListener('orders', () => (revision += 1))
     source.addEventListener('whatsapp', () => (revision += 1))
+    source.addEventListener('sync', () => (revision += 1))
     source.addEventListener('settings', () => {
       revision += 1
       void loadTunnel()

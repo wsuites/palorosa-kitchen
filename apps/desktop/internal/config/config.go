@@ -275,6 +275,9 @@ type WP struct {
 	AdminPassword  string
 	ConsumerKey    string
 	ConsumerSecret string
+	// AdminCookies is the wp-admin session copied from the browser. It skips
+	// the form login, which a captcha or a WAF can block.
+	AdminCookies string
 	// ExportID, ExportCronKey and ExportToken select the WP All Export saved
 	// export the order sync runs. An empty token is derived from the key.
 	ExportID      string
@@ -293,6 +296,7 @@ func ResolveWP(values settings.Values) WP {
 		AdminPassword:  pick(values.WP.AdminPassword, env("WP_ADMIN_PASSWORD", "")),
 		ConsumerKey:    pick(values.WP.ConsumerKey, env("WOOCOMERCE_CONSUMER_KEY", "")),
 		ConsumerSecret: pick(values.WP.ConsumerSecret, env("WOOCOMERCE_CONSUMER_SECRET", "")),
+		AdminCookies:   pick(values.WP.AdminCookies, env("WP_ADMIN_COOKIES", "")),
 		ExportID:       pick(values.WP.ExportID, env("WP_EXPORT_ID", "1")),
 		ExportCronKey:  pick(values.WP.ExportCronKey, env("WP_EXPORT_CRON_KEY", "")),
 		ExportToken:    env("WP_EXPORT_TOKEN", ""),
